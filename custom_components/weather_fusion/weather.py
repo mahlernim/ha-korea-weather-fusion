@@ -46,12 +46,10 @@ class WeatherFusionWeather(WeatherFusionEntity, WeatherEntity):
     @property
     def condition(self):
         snapshot = self.manager.source_snapshots()["naver_weather"]
-        if snapshot.last_reported is None:
-            return None
+        reported = snapshot.reported_at("condition")
         if (
-            not timedelta(0)
-            <= dt_util.utcnow() - snapshot.last_reported
-            <= CURRENT_MAX_AGE
+            reported is None
+            or not timedelta(0) <= dt_util.utcnow() - reported <= CURRENT_MAX_AGE
         ):
             return None
         return snapshot.condition

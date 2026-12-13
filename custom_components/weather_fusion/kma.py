@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
 
 from .catalog import ForecastLocation
+from .timestamps import provider_time
 
 KMA_ZONE_URL = "https://www.weather.go.kr/w/rest/zone/dong.do"
 _REQUEST_HEADERS = {
@@ -160,6 +162,25 @@ def parse_current_weather(html: str) -> dict[str, float]:
 
 def parse_current_fields(html: str) -> tuple[dict[str, float], dict[str, str]]:
     """Keep usable fields when another observation is missing or malformed."""
+    return _parse_fields(html, BeautifulSoup(html, "html.parser"))
+
+
+def parse_timed_fields(html: str, fetched: datetime):
+    soup = BeautifulSoup(html, "html.parser")
+    values, errors = _parse_fields(html, soup)
+    times = {}
+    for selector, keys in (
+        (".odam-updated .updated-at span", ("temperature", "humidity", "wind_speed")),
+        (".cmp-cur-weather-air p.right", ("pm10", "pm25")),
+    ):
+        for node in soup.select(selector):
+            if stamp := provider_time(node.get_text(" ", strip=True), fetched):
+                times.update(dict.fromkeys(keys, stamp))
+                break
+    return values, errors, times
+
+
+def _parse_fields(html: str, soup: BeautifulSoup):
     patterns = {
         "temperature": r'<span class="tmp">\s*([-+]?\d+(?:\.\d+)?)',
         "humidity": (
@@ -180,7 +201,6 @@ def parse_current_fields(html: str) -> tuple[dict[str, float], dict[str, str]]:
         "pm25": (0, 2000),
     }
     values, errors = {}, {}
-    soup = BeautifulSoup(html, "html.parser")
     air = {}
     for key in ("pm10", "pm25"):
         label = soup.select_one(f'[data-air-type="{key}"]')
