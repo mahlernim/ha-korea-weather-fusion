@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from bs4 import BeautifulSoup
 
 from .source import KOREA_TZ, DailyForecast, HourlyForecast, SourceSnapshot
+from .timestamps import provider_time
 
 _HOURLY_PREFIX = "div.graph_inner._hourly_weather > ul"
 _FORECAST_SUFFIX = "> dl > dd.weather_box > i > span"
@@ -122,7 +123,25 @@ def parse_weather(
 
 def parse_air(html: str) -> tuple[dict[str, float], dict[str, str]]:
     """Parse the Naver PM10 and PM2.5 page."""
-    values, errors = _texts(html, AIR_SELECTORS)
+    return _air_fields(BeautifulSoup(html, "html.parser"))
+
+
+def _air_fields(soup):
+    # The first survey popup exposes US AQI indices, not concentrations.
+    panel = soup.select_one(".detail_content._today")
+    if panel or soup.select_one(".survey_info, .survey_result"):
+        values = {}
+        for box in soup.select(".detail_content._today .state_info .text_box"):
+            title, number = box.select_one(".title"), box.select_one(".num")
+            if title and number:
+                key = {"미세": "pm10", "초미세": "pm25"}.get(title.get_text(strip=True))
+                if key:
+                    values[key] = number.get_text(strip=True)
+        if not values:
+            raise ValueError("no_values")
+        errors = {k: f"missing_selector:{k}" for k in AIR_SELECTORS if k not in values}
+    else:
+        values, errors = _texts(soup, AIR_SELECTORS)
     numeric: dict[str, float] = {}
     for key, value in values.items():
         try:
@@ -130,6 +149,20 @@ def parse_air(html: str) -> tuple[dict[str, float], dict[str, str]]:
         except ValueError as err:
             errors[key] = str(err)
     return numeric, errors
+
+
+def parse_air_snapshot(html: str, fetched_at: datetime) -> SourceSnapshot:
+    soup = BeautifulSoup(html, "html.parser")
+    numeric, errors = _air_fields(soup)
+    node = soup.select_one(".detail_content._today .offer_info")
+    stamp = provider_time(node.get_text(" ", strip=True), fetched_at) if node else None
+    return SourceSnapshot(
+        "naver_air",
+        fetched_at,
+        numeric=numeric,
+        value_errors=errors,
+        field_times=dict.fromkeys(AIR_SELECTORS, stamp) if stamp else {},
+    )
 
 
 def condition_from_text(text: str, *, night: bool = False) -> str | None:
@@ -248,6 +281,25 @@ def parse_weather_snapshot(html: str, fetched_at: datetime) -> SourceSnapshot:
         if current
         else None
     )
+    times = {}
+    for node in soup.select("._cs_weather .notice_area .layer_pop p.desc"):
+        match = re.search(
+            r"현재 및 1시간예보\s+([\d.: ]+)\s*업데이트", node.get_text(" ", strip=True)
+        )
+        if match and (stamp := provider_time(match[1], fetched_at)):
+            times = dict.fromkeys(
+                (
+                    "temperature",
+                    "humidity",
+                    "wind_speed",
+                    "wind_direction",
+                    "condition",
+                ),
+                stamp,
+            )
+            break
+    if current and current.get_text(strip=True) and condition is None:
+        errors["condition"] = "unknown_condition"
     if source_date is not None and source_date != now.date():
         # An HTTP 200 can still contain yesterday's page. Its dated forecasts
         # may remain useful, but its current observations must not become fresh.
@@ -265,5 +317,6 @@ def parse_weather_snapshot(html: str, fetched_at: datetime) -> SourceSnapshot:
         daily=tuple(daily),
         hourly=tuple(hourly),
         condition=condition,
+        field_times=times,
         attributes={"source_date": source_date.isoformat() if source_date else None},
     )

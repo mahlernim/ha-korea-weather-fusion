@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -41,8 +43,13 @@ from .const import (
     WEATHERI_SCAN_INTERVAL,
 )
 from .http import async_fetch_page
-from .kma import parse_current_fields, parse_current_weather
-from .naver import parse_air, parse_weather_snapshot
+from .kma import parse_current_weather, parse_timed_fields
+from .naver import (
+    AIR_SELECTORS,
+    WEATHER_SELECTORS,
+    parse_air_snapshot,
+    parse_weather_snapshot,
+)
 from .source import KOREA_TZ, SourceSnapshot
 from .weatheri import (
     AIR_KEYS,
@@ -122,7 +129,9 @@ class WeatherFusionEngine:
         self.snapshots = snapshots
         self.now = now or dt_util.utcnow()
 
-    def _source_freshness_reason(self, group: str, max_age: timedelta) -> str | None:
+    def _source_freshness_reason(
+        self, group: str, max_age: timedelta, key: str = ""
+    ) -> str | None:
         snapshot = self.snapshots.get(group)
         if snapshot is None:
             return f"source_snapshot_missing:{group}"
@@ -130,7 +139,10 @@ class WeatherFusionEngine:
             if snapshot.unavailable_reason:
                 return snapshot.unavailable_reason
             return f"source_activity_missing:{group}"
-        age = self.now - snapshot.last_reported
+        reported = snapshot.reported_at(key)
+        if reported is None:
+            return f"source_time_in_future:{group}"
+        age = self.now - reported
         if age < timedelta(0):
             return f"source_time_in_future:{group}"
         if age > max_age:
@@ -139,7 +151,7 @@ class WeatherFusionEngine:
 
     def _candidate_value(self, candidate: Candidate) -> tuple[float | None, str | None]:
         if reason := self._source_freshness_reason(
-            candidate.source_group, candidate.max_age
+            candidate.source_group, candidate.max_age, candidate.key
         ):
             return None, reason
         snapshot = self.snapshots[candidate.source_group]
@@ -229,7 +241,7 @@ class WeatherFusionEngine:
         """Return one text metric from a normalized snapshot."""
         if group == "naver_weather" and key in FORECAST_KEYS:
             return self.forecast(key)
-        if reason := self._source_freshness_reason(group, max_age):
+        if reason := self._source_freshness_reason(group, max_age, key):
             return TextResult(None, None, {source: reason})
         snapshot = self.snapshots[group]
         if key in snapshot.value_errors:
@@ -273,6 +285,9 @@ class WeatherFusionManager:
         self.settings = settings
         self.software_version: str | None = None
         self._listeners: set[Callable[[], None]] = set()
+        self._read_engine: WeatherFusionEngine | None = None
+        self._kma_times: dict[str, datetime] = {}
+        self.field_history: dict[str, dict[str, dict[str, Any]]] = {}
         self._stopped = False
         self._tasks: set[asyncio.Task] = set()
         self._weatheri_lock = asyncio.Lock()
@@ -406,8 +421,37 @@ class WeatherFusionManager:
     def _notify(self) -> None:
         if self._stopped:
             return
-        for listener in tuple(self._listeners):
-            listener()
+        with self.read_batch():
+            for listener in tuple(self._listeners):
+                listener()
+
+    @contextmanager
+    def read_batch(self):
+        """Share one clock and snapshot only during synchronous reads. Never await."""
+        previous = self._read_engine
+        self._read_engine = WeatherFusionEngine(self._build_snapshots())
+        try:
+            yield
+        finally:
+            self._read_engine = previous
+
+    def _record_fields(
+        self, group: str, when: datetime, fields: dict[str, bool]
+    ) -> None:
+        """Track usable fields per entry lifetime. Never store provider text."""
+        history = self.field_history.setdefault(group, {})
+        for key, ok in fields.items():
+            item = history.setdefault(
+                key, {"last_valid": None, "consecutive_misses": 0}
+            )
+            if ok:
+                item.update(last_valid=when.isoformat(), consecutive_misses=0)
+            else:
+                if item["last_valid"] and not item["consecutive_misses"]:
+                    logging.getLogger(__name__).warning(
+                        "%s field %s unavailable after a valid parse", group, key
+                    )
+                item["consecutive_misses"] += 1
 
     @callback
     def _async_timer(self, now: datetime) -> None:
@@ -438,16 +482,28 @@ class WeatherFusionManager:
                         parse_weather_snapshot, html, fetched_at
                     )
                 else:
-                    numeric, value_errors = await self.hass.async_add_executor_job(
-                        parse_air, html
-                    )
-                    snapshot = SourceSnapshot(
-                        group, fetched_at, numeric=numeric, value_errors=value_errors
+                    snapshot = await self.hass.async_add_executor_job(
+                        parse_air_snapshot, html, fetched_at
                     )
             except (TimeoutError, ClientError, ValueError, UnicodeDecodeError) as err:
+                if str(err) == "no_values":
+                    keys = (
+                        WEATHER_SELECTORS if group == "naver_weather" else AIR_SELECTORS
+                    )
+                    self._record_fields(
+                        group, dt_util.utcnow(), dict.fromkeys(keys, False)
+                    )
                 self._naver_last_error[group] = f"{type(err).__name__}: {err}"
                 continue
 
+            fields = dict.fromkeys(snapshot.numeric.keys() | snapshot.text.keys(), True)
+            fields.update(dict.fromkeys(snapshot.value_errors, False))
+            if group == "naver_weather":
+                fields["condition"] = snapshot.condition is not None
+                fields["hourly_conditions"] = bool(snapshot.hourly) and all(
+                    point.condition is not None for point in snapshot.hourly
+                )
+            self._record_fields(group, fetched_at, fields)
             self._naver_snapshots[group] = snapshot
             self._naver_last_error[group] = None
         self._notify()
@@ -530,6 +586,7 @@ class WeatherFusionManager:
             else:
                 self._weatheri_using_cache[group] = True
         else:
+            self._record_fields(group, now, {"daily": True})
             self._weatheri_forecast = forecast
             self._weatheri_last_success[group] = now
             self._weatheri_last_error[group] = None
@@ -568,6 +625,11 @@ class WeatherFusionManager:
                 self._weatheri_using_cache[group] = True
             self._schedule_air_retry()
         else:
+            self._record_fields(
+                group,
+                air_now,
+                {k: air.measurements.get(k) is not None for k in AIR_KEYS},
+            )
             self._weatheri_air = air
             self._weatheri_last_success[group] = air_now
             self._weatheri_last_error[group] = None
@@ -651,17 +713,27 @@ class WeatherFusionManager:
         session = async_get_clientsession(self.hass)
         try:
             html = await async_fetch_page(session, self.settings.kma_url)
-            values, errors = await self.hass.async_add_executor_job(
-                parse_current_fields, html
+            reported = dt_util.utcnow()
+            values, errors, times = await self.hass.async_add_executor_job(
+                parse_timed_fields, html, reported
             )
         except (TimeoutError, ClientError, ValueError, UnicodeDecodeError) as err:
+            if str(err) == "missing_pattern:no_current_values":
+                self._record_fields(
+                    "weather_go_kr",
+                    dt_util.utcnow(),
+                    dict.fromkeys(KMA_METRIC_KEYS, False),
+                )
             self._kma_last_error = f"{type(err).__name__}: {err}"
             self._notify()
             return
 
-        reported = dt_util.utcnow()
+        self._kma_times = times
+        self._record_fields(
+            "weather_go_kr", reported, {k: k in values for k in KMA_METRIC_KEYS}
+        )
         self._kma_samples = {
-            key: KmaSample(value=value, last_reported=reported)
+            key: KmaSample(value=value, last_reported=times.get(key, reported))
             for key, value in values.items()
         }
         self._kma_last_success = reported
@@ -698,7 +770,12 @@ class WeatherFusionManager:
                 else None,
                 "last_error": error,
                 "source_url": url,
-                "freshness_basis": "fetch_time",
+                "freshness_basis": "per_field"
+                if snapshot.field_times
+                else "fetch_time",
+                "provider_times": {
+                    k: v.isoformat() for k, v in snapshot.field_times.items()
+                },
             },
         )
 
@@ -798,6 +875,11 @@ class WeatherFusionManager:
 
     def source_snapshots(self) -> dict[str, SourceSnapshot]:
         """Normalize current external states and direct KMA data."""
+        if self._read_engine is not None:
+            return self._read_engine.snapshots
+        return self._build_snapshots()
+
+    def _build_snapshots(self) -> dict[str, SourceSnapshot]:
         kma_errors = {
             key: f"kma_metric_missing:{key}"
             for key in KMA_METRIC_KEYS
@@ -819,6 +901,7 @@ class WeatherFusionManager:
                     key: sample.value for key, sample in self._kma_samples.items()
                 },
                 value_errors=kma_errors,
+                field_times=self._kma_times,
                 unavailable_reason=kma_unavailable,
                 attributes={
                     "last_attempt": self._kma_last_attempt.isoformat()
@@ -829,14 +912,17 @@ class WeatherFusionManager:
                     else None,
                     "last_error": self._kma_last_error,
                     "source_url": self.settings.kma_url,
-                    "freshness_basis": "fetch_time",
+                    "freshness_basis": "per_field" if self._kma_times else "fetch_time",
+                    "provider_times": {
+                        k: v.isoformat() for k, v in self._kma_times.items()
+                    },
                 },
             ),
         }
         return snapshots
 
     def _engine(self) -> WeatherFusionEngine:
-        return WeatherFusionEngine(self.source_snapshots())
+        return self._read_engine or WeatherFusionEngine(self.source_snapshots())
 
     def source_activity(self, group: str) -> datetime | None:
         """Return the newest report represented by one normalized snapshot."""
@@ -875,7 +961,9 @@ class WeatherFusionManager:
 
     def kma_metric_attributes(self, key: str) -> dict[str, Any]:
         attributes = self.kma_metric(key).attributes
-        attributes.update(self.source_snapshots()["weather_go_kr"].attributes)
+        attributes.update(
+            self.source_snapshots()["weather_go_kr"].field_attributes(key)
+        )
         return attributes
 
     def naver_numeric_metric(self, key: str) -> FusionResult:
@@ -906,7 +994,7 @@ class WeatherFusionManager:
             result = self.naver_text_metric(key)
             group = "naver_weather"
         attributes = result.attributes
-        attributes.update(self.source_snapshots()[group].attributes)
+        attributes.update(self.source_snapshots()[group].field_attributes(key))
         return attributes
 
     def weatheri_numeric_metric(self, key: str) -> FusionResult:
@@ -994,14 +1082,15 @@ class WeatherFusionManager:
 
     def status(self) -> str:
         """Summarize capability loss separately from retained source data."""
-        metrics = [self.metric(key) for key in METRIC_KEYS]
+        engine = self._engine()
+        metrics = [engine.metric(key) for key in METRIC_KEYS]
         values = [item.value for item in metrics]
-        predictions = [self.forecast(key).value for key in FORECAST_KEYS]
+        predictions = [engine.forecast(key).value for key in FORECAST_KEYS]
         if all(value is None for value in (*values, *predictions)):
             return "unavailable"
         if any(value is None for value in (*values, *predictions)):
             return "degraded"
-        snapshots = self.source_snapshots()
+        snapshots = engine.snapshots
         selected = {
             ("naver_air" if key in ("pm10", "pm25") else "naver_weather")
             if source == "naver"

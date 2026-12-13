@@ -48,10 +48,15 @@ Korea Weather Fusion은 대한민국 날씨와 대기질 정보를 Home Assistan
 텍스트 예보는 네이버에서만 제공하므로 다른 소스로 대체할 수 없습니다. 소스가
 없거나 유효 시간을 넘으면 해당 항목을 사용할 수 없는 상태로 표시합니다.
 
-기상청과 네이버의 최신성은 가져온 시각을 기준으로 판단하며, 제공처가 오래된
-관측을 다시 보내는 상황을 완전히 감지하지는 못합니다. 웨더아이 대기질은 제공처의
-관측 시각을 사용합니다. 진단 정보의 `freshness_basis`에서 이 차이를 확인할 수
-있습니다. 선택·제외한 소스와 사유는 각 센서 속성에 표시됩니다.
+기상청 현재 날씨와 대기질, 네이버 현재 날씨와 대기질은 항목별 제공 시각을
+우선합니다. 네이버의 날씨 업데이트 시각은 실제 관측 시각과 다를 수 있습니다.
+진단 정보의 `provider_times`에 없는 항목은 조회 시각을 사용하며 이 경우
+오래된 응답을 구분하지 못할 수 있습니다. 예보는 별도로 날짜와 시간을 확인합니다.
+웨더아이 대기질은 관측 시각을 사용합니다. `field_history`는 통합을 불러온 후
+마지막으로 유효했던 시각과 연속 누락 횟수를 기록합니다. 누락만으로 웹페이지 변경을
+단정할 수 없습니다. 다시 불러오면 기록이 초기화됩니다.
+
+선택·제외한 소스와 사유는 각 센서 속성에 표시됩니다.
 
 대표 관측과 텍스트 예보가 모두 없으면 **사용 가능한 데이터 없음**, 일부가 없으면
 **일부 데이터 없음**입니다. 필요한 값이 모두 있어도 선택된 소스의 이전 자료를
@@ -210,9 +215,13 @@ Weatheri forecasts must have today's source date. Hourly and 3/6/9/12-hour text
 forecasts are Naver-only, so other sources cannot replace them. A metric becomes
 unavailable when no eligible value remains.
 
-KMA and Naver freshness uses fetch time, which cannot reliably detect a provider
-serving old observations again. Weatheri air uses the provider observation time.
-Diagnostics identify this distinction in `freshness_basis`. Sensor attributes
+KMA and Naver current readings use field-specific provider times when available.
+Naver's update time need not equal the observation time. Fields absent from
+`provider_times` use fetch time and may miss a frozen page. Forecast dates
+and times are checked independently. Weatheri air uses observation time.
+Diagnostics include `field_history` with last valid parse and consecutive
+misses since entry load. A missing field alone cannot prove a markup change.
+Reloading resets this history. Sensor attributes
 show selected and rejected sources with reasons.
 
 Status is unavailable when all representative metrics and text forecasts are
